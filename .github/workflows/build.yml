@@ -1,69 +1,77 @@
-﻿name: Build StarDock
+﻿name: Build and Release StarDock
 
 on:
-  workflow_dispatch:
   push:
     branches: [main]
     paths:
       - 'src/**'
       - '.github/workflows/build.yml'
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: stardock-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: windows-2022
-    timeout-minutes: 20
-
+  build-release:
+    runs-on: windows-latest
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Install .NET SDK
-        uses: actions/setup-dotnet@v4
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish self-contained Windows app
+      - name: Publish self-contained Windows application
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          dotnet publish src/StarDock/StarDock.csproj `
-            --configuration Release `
-            --runtime win-x64 `
-            --self-contained true `
-            -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
-            -p:PublishTrimmed=false `
-            -p:DebugType=None `
-            -p:DebugSymbols=false `
-            --output artifacts/StarDock-win-x64
-          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed.' }
-          if (!(Test-Path 'artifacts/StarDock-win-x64/StarDock.exe')) {
-            throw 'StarDock.exe was not found.'
-          }
+          dotnet publish src/StarDock/StarDock.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishTrimmed=false -o publish
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
+          if (!(Test-Path 'publish/StarDock.exe')) { throw 'StarDock.exe was not produced' }
 
-      - name: Add package instructions
+      - name: Create ZIP and checksum
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           @'
-          StarDock 星栈 — 界面预览版
+          StarDock - Windows x64 interface preview
 
-          系统要求：支持 .NET 8 的 Windows 10/11 x64。
-          将压缩包完整解压到可写目录，然后运行 StarDock.exe。
-          无需另行安装 .NET 运行时。
+          Extract the entire ZIP, then run StarDock.exe.
+          The .NET runtime is included. No separate .NET installation is required.
+          Target platform: Windows 10/11 x64.
 
-          此版本仅包含初始界面，尚未内置 Xray-core，不能连接代理。
-          添加节点和连接按钮暂未启用。
-          单文件程序首次启动时会将内置原生组件解压到用户临时目录。
-          此构建未经代码签名。
-          '@ | Set-Content 'artifacts/StarDock-win-x64/使用说明.txt' -Encoding utf8
+          This is an interface-only preview. Xray-core is not included yet.
+          Node management and proxy connections are not implemented.
+          '@ | Set-Content 'publish/READ-ME.txt' -Encoding utf8
+          Compress-Archive -Path 'publish/*' -DestinationPath 'dist/StarDock-win-x64-preview.zip' -Force
+          $hash = (Get-FileHash 'dist/StarDock-win-x64-preview.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  StarDock-win-x64-preview.zip" | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
 
-      - name: Upload portable package
-        uses: actions/upload-artifact@v4
-        with:
-          name: StarDock-win-x64-preview
-          path: artifacts/StarDock-win-x64/
-          if-no-files-found: error
-          retention-days: 14
+      - name: Publish GitHub prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "preview-$env:GITHUB_RUN_NUMBER-$env:GITHUB_RUN_ATTEMPT"
+          @'
+          ## StarDock Windows x64 interface preview
+
+          Download **StarDock-win-x64-preview.zip** from Assets, extract the entire archive, then run **StarDock.exe**.
+          The .NET runtime is included; users do not need to install it separately.
+
+          **Preview scope:** interface only. Xray-core, node management, and proxy connections are not included yet.
+
+          GitHub's automatically generated Source code archives contain source files, not the runnable application.
+          '@ | Set-Content 'release-notes.md' -Encoding utf8
+          gh release create "$tag" 'dist/StarDock-win-x64-preview.zip' 'dist/SHA256SUMS.txt' --repo "$env:GH_REPO" --target "$env:GITHUB_SHA" --title "StarDock $tag" --notes-file 'release-notes.md' --prerelease
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed' }
+          "Release: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag" >> $env:GITHUB_STEP_SUMMARY
