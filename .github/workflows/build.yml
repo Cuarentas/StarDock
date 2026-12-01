@@ -1,77 +1,93 @@
-﻿name: Build and Release StarDock
+﻿name: 发布
+run-name: 发布 · 第${{ github.run_number }}次
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: stardock-release-${{ github.ref }}
+  group: stardock-publish
   cancel-in-progress: false
 
 jobs:
-  build-release:
+  release:
+    name: 打包并发布
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v5
+      - name: 获取代码
+        uses: actions/checkout@v4
 
-      - name: Set up .NET
-        uses: actions/setup-dotnet@v5
+      - name: 准备环境
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish self-contained Windows application
-        shell: pwsh
+      - name: 编译程序
         run: |
           $ErrorActionPreference = 'Stop'
           dotnet publish src/StarDock/StarDock.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishTrimmed=false -o publish
-          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
-          if (!(Test-Path 'publish/StarDock.exe')) { throw 'StarDock.exe was not produced' }
+          if ($LASTEXITCODE -ne 0) { throw '编译失败' }
+          if (!(Test-Path 'publish/StarDock.exe')) { throw '未找到 StarDock.exe' }
 
-      - name: Create ZIP and checksum
-        shell: pwsh
+      - name: 打包文件
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
           @'
-          StarDock - Windows x64 interface preview
+          StarDock 星栈：界面预览版
+          系统：Windows 10/11 x64。
+          完整解压后运行 StarDock.exe，无需另外安装 .NET。
+          当前仅有界面骨架，尚未包含 Xray-core、节点管理和代理连接功能。
+          '@ | Set-Content 'publish/使用说明.txt' -Encoding utf8
+          Compress-Archive -Path 'publish/*' -DestinationPath 'dist/StarDock-win-x64.zip' -Force
+          git archive --format=zip --output=dist/StarDock-source.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw '工程源码打包失败' }
+          $lines = Get-ChildItem 'dist/*.zip' | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $lines | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
 
-          Extract the entire ZIP, then run StarDock.exe.
-          The .NET runtime is included. No separate .NET installation is required.
-          Target platform: Windows 10/11 x64.
-
-          This is an interface-only preview. Xray-core is not included yet.
-          Node management and proxy connections are not implemented.
-          '@ | Set-Content 'publish/READ-ME.txt' -Encoding utf8
-          Compress-Archive -Path 'publish/*' -DestinationPath 'dist/StarDock-win-x64-preview.zip' -Force
-          $hash = (Get-FileHash 'dist/StarDock-win-x64-preview.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  StarDock-win-x64-preview.zip" | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
-
-      - name: Publish GitHub prerelease
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: 发布下载包
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "preview-$env:GITHUB_RUN_NUMBER-$env:GITHUB_RUN_ATTEMPT"
+          $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           @'
-          ## StarDock Windows x64 interface preview
+          ## 星栈 · 界面预览
 
-          Download **StarDock-win-x64-preview.zip** from Assets, extract the entire archive, then run **StarDock.exe**.
-          The .NET runtime is included; users do not need to install it separately.
+          在下方 Assets 中下载：
+          - StarDock-win-x64.zip：Windows 可运行程序，完整解压后运行 StarDock.exe，自带 .NET 运行时。
+          - StarDock-source.zip：本次构建对应的工程源码。
+          - SHA256SUMS.txt：下载文件校验值。
 
-          **Preview scope:** interface only. Xray-core, node management, and proxy connections are not included yet.
-
-          GitHub's automatically generated Source code archives contain source files, not the runnable application.
+          当前仅有界面骨架，尚未包含 Xray-core、节点管理和代理连接功能。
+          GitHub 自动生成的 Source code 下载项也属于源码，不能直接运行。
           '@ | Set-Content 'release-notes.md' -Encoding utf8
-          gh release create "$tag" 'dist/StarDock-win-x64-preview.zip' 'dist/SHA256SUMS.txt' --repo "$env:GH_REPO" --target "$env:GITHUB_SHA" --title "StarDock $tag" --notes-file 'release-notes.md' --prerelease
-          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed' }
-          "Release: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag" >> $env:GITHUB_STEP_SUMMARY
+          gh release create $tag --target "$env:GITHUB_SHA" --title "星栈 · 预览 $env:GITHUB_RUN_NUMBER" --notes-file release-notes.md --draft
+          if ($LASTEXITCODE -ne 0) { throw '创建发布草稿失败，请检查此步骤日志' }
+          gh release upload $tag dist/StarDock-win-x64.zip dist/StarDock-source.zip dist/SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw '上传附件失败，发布保留为草稿，请检查此步骤日志' }
+          gh release edit $tag --draft=false --prerelease
+          if ($LASTEXITCODE -ne 0) { throw '公开发布失败，请检查此步骤日志' }
+          $raw = gh release view $tag --json url,isDraft,assets
+          if ($LASTEXITCODE -ne 0) { throw '读取发布结果失败' }
+          $release = ($raw -join "`n") | ConvertFrom-Json
+          if ($release.isDraft) { throw '发布仍为草稿，尚未公开' }
+          foreach ($expected in @('StarDock-win-x64.zip', 'StarDock-source.zip', 'SHA256SUMS.txt')) {
+            $asset = @($release.assets | Where-Object { $_.name -eq $expected })
+            if ($asset.Count -ne 1 -or $asset[0].size -le 0) { throw "附件不存在或为空：$expected" }
+          }
+          "## 发布成功" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          "[打开下载页面]($($release.url))" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($asset in $release.assets) {
+            "- [$($asset.name)]($($asset.url))" >> $env:GITHUB_STEP_SUMMARY
+          }
